@@ -99,6 +99,87 @@ class ToggleFixedViewTests(BudgetDbTestCase):
         transaction.refresh_from_db()
         self.assertFalse(transaction.is_not_fixed)
 
+    def test_toggle_uses_selected_iban_for_totals(self) -> None:
+        for follow in (1, 2, 3):
+            make_transaction(
+                iban="NL01MAIN",
+                follow_number=follow,
+                amount=-10,
+                date=date(2026, 3, 2 + follow),
+            ).save()
+        transaction = make_transaction(
+            iban="NL02SECOND",
+            follow_number=10,
+            amount=-500,
+            date=date(2026, 3, 5),
+            code="cb",
+            name_other_party="FixCo",
+            name_other_party_normalized="fixco",
+        )
+        transaction.save()
+
+        response = self.make_client().post(
+            "/transactions/toggle-fixed",
+            {"id": transaction.id, "iban": "NL02SECOND"},
+        )
+
+        self.assertEqual(200, response.status_code)
+        # The selected account has no budget, so spent/left are its own 500 and -500,
+        # not the main account's 30 and -30.
+        self.assertContains(response, 'data-testid="spent-total" hx-swap-oob="true">500.00')
+        self.assertContains(response, 'data-testid="left-total" hx-swap-oob="true">-500.00')
+        # The fragment replaces the control, so it must keep the selected account for
+        # the next toggle.
+        self.assertContains(response, 'name="iban" value="NL02SECOND"')
+
+    def test_toggle_unknown_iban_returns_400_and_keeps_state(self) -> None:
+        transaction = make_transaction(code="ei", date=date(2026, 10, 5))
+        transaction.save()
+
+        response = self.make_client().post(
+            "/transactions/toggle-fixed",
+            {"id": transaction.id, "iban": "NL99UNKNOWN0000000"},
+        )
+
+        self.assertEqual(400, response.status_code)
+        transaction.refresh_from_db()
+        self.assertFalse(transaction.is_not_fixed)
+
+    def test_toggle_from_selected_week_updates_that_week(self) -> None:
+        make_transaction(
+            amount=3000,
+            date=date(2098, 12, 15),
+            code="sb",
+            name_other_party="Employer",
+            name_other_party_normalized="employer",
+            follow_number=1,
+        ).save()
+        transaction = make_transaction(
+            amount=-100,
+            date=date(2099, 1, 6),
+            code="cb",
+            name_other_party="Insurance",
+            name_other_party_normalized="insurance",
+            follow_number=2,
+        )
+        transaction.save()
+        week = transaction.date.isocalendar().week
+
+        page = self.make_client().get(f"/budget/2099/1/{week}")
+        self.assertContains(page, f'data-testid="week-{week}-transactions"')
+        self.assertContains(page, 'name="iban" value=""')
+
+        response = self.make_client().post(
+            "/transactions/toggle-fixed", {"id": transaction.id, "iban": ""}
+        )
+
+        self.assertEqual(200, response.status_code)
+        self.assertContains(
+            response, f'data-testid="spent-week-{week}" hx-swap-oob="true">100.00'
+        )
+        self.assertContains(response, 'data-testid="spent-total" hx-swap-oob="true">100.00')
+        self.assertContains(response, 'data-testid="left-total" hx-swap-oob="true">2900.00')
+
 
 @override_settings(TEST_MODE=True)
 class OverviewViewTests(BudgetDbTestCase):
@@ -139,6 +220,19 @@ class OverviewViewTests(BudgetDbTestCase):
         self.assertContains(response, 'data-testid="budget-value">2200')
         self.assertContains(response, 'data-testid="spent-total">150')
         self.assertContains(response, 'data-testid="week-1"')
+
+    def test_overview_iban_view_embeds_selected_iban_in_toggle(self) -> None:
+        make_transaction(
+            iban="NL01RABO0000000001",
+            follow_number=9,
+            amount=-25,
+            date=date(2099, 1, 6),
+            code="ei",
+            name_other_party="Streaming",
+            name_other_party_normalized="streaming",
+        ).save()
+        response = self.make_client().get("/budget/2099/1/NL01RABO0000000001")
+        self.assertContains(response, 'name="iban" value="NL01RABO0000000001"')
 
     def test_overview_fixed_query_renders_card(self) -> None:
         self.seed()
