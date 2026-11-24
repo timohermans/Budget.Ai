@@ -40,13 +40,20 @@ try
     {
         await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 5_000 });
     }
-    catch (PlaywrightException) when (!Console.IsOutputRedirected)
+    catch (PlaywrightException)
     {
+        Log.Error("Rabobank session expired: the browser is on {Url}, so this run cannot continue.", page.Url);
+
+        if (Console.IsOutputRedirected)
+        {
+            throw;
+        }
+
         // Rabobank has no automatable login: the code in BANKING_LOGIN_CODE is behind a QR
         // scan in the Rabo App. When a human is watching, give them time to scan it. The
         // hourly launchd run has redirected output, so it still fails fast instead of
         // blocking the next run for ten minutes.
-        Log.Information("Not logged in. Scan the QR code in the Chrome window (10 minutes)...");
+        Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
         await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
     }
 

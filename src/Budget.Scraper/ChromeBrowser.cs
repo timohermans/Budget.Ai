@@ -9,6 +9,7 @@ public class ChromeBrowser : IAsyncDisposable
     private readonly string _cdpPort;
     private IPlaywright? _playwright;
     private Process? _process = null;
+    private IBrowser? _browser;
 
     public ChromeBrowser(string browserPath, string cdpPort)
     {
@@ -132,7 +133,8 @@ public class ChromeBrowser : IAsyncDisposable
         if (await IsCdpUpAsync())
         {
             Log.Debug("CDP is already running");
-            return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+            _browser = await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+            return _browser;
         }
 
         StartChrome();
@@ -150,7 +152,8 @@ public class ChromeBrowser : IAsyncDisposable
             return null;
         }
 
-        return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+        _browser = await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+        return _browser;
     }
 
     /// <summary>
@@ -180,18 +183,34 @@ public class ChromeBrowser : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _process?.Dispose();
-        if (_playwright is null)
+
+        // Ask Chrome to shut itself down through Browser.close so it takes its normal exit
+        // path, which is what flushes the cookie database. A signal does not, and the session
+        // is only as durable as what actually reaches disk.
+        if (_browser is not null)
         {
-            return;
+            try
+            {
+                await _browser.CloseAsync();
+            }
+            catch (PlaywrightException ex)
+            {
+                Log.Debug(ex, "Could not close the browser over CDP");
+            }
+
+            _browser = null;
         }
 
-        if (_playwright is IAsyncDisposable asyncDisposable)
+        if (_playwright is not null)
         {
-            await asyncDisposable.DisposeAsync();
-        }
-        else if (_playwright is IDisposable disposable)
-        {
-            disposable.Dispose();
+            if (_playwright is IAsyncDisposable asyncDisposable)
+            {
+                await asyncDisposable.DisposeAsync();
+            }
+            else if (_playwright is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
         }
 
         await QuitAsync();
@@ -260,6 +279,11 @@ public class ChromeBrowser : IAsyncDisposable
         var info = new ProcessStartInfo(_browserPath) { UseShellExecute = false };
         info.ArgumentList.Add($"--remote-debugging-port={_cdpPort}");
         info.ArgumentList.Add($"--user-data-dir={UserDataDir}");
+        // Rabobank's authenticated session is a session-scoped cookie, and Chrome only writes
+        // those to disk when it intends to restore the previous session. Without this the
+        // login is lost on the next restart, which is why runs started failing hours apart.
+        info.ArgumentList.Add("--restore-last-session");
+        info.ArgumentList.Add("--hide-crash-restore-bubble");
 
         var process = Process.Start(info);
         _process = process;
