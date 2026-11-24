@@ -53,6 +53,12 @@ BUDGET_ALLOWED_HOSTS=localhost,127.0.0.1
 # BUDGET_SECRET_KEY=change-me
 ```
 
+`BUDGET_DEBUG` and `BUDGET_TEST_MODE` both default to off, and `BUDGET_ENV`
+never enables debug mode. When `BUDGET_DEBUG` is off the app refuses to start
+without a real `BUDGET_SECRET_KEY` (it rejects the Django development
+placeholder), so a deployment cannot come up with forgeable session cookies or
+the development authentication bypass.
+
 `DATABASE_URL` takes precedence, then `ConnectionStrings__Budget` (Npgsql
 `Key=Value;...` form), then `BUDGET_DB_CONNECTION`, then the local default
 `budget:budget@localhost:5432/budget`.
@@ -145,10 +151,11 @@ Authentication has three modes:
 - **Cookie-only mode** — leave `Oidc__Authority` empty. No OIDC routes are
   registered. Local development uses test mode.
 - **Test mode** — enabled only when `BUDGET_DEBUG=true` and
-  `BUDGET_TEST_MODE=true`. A request with `X-Test-User: <id>` is authenticated as
-  that id without creating or looking up a user row, the id is stored in the
-  signed-cookie session, and antiforgery validation is bypassed. This is what the
-  Playwright suite uses.
+  `BUDGET_TEST_MODE=true` are both set explicitly (both default to off, so a
+  deployment that sets neither cannot be authenticated through the header). A
+  request with `X-Test-User: <id>` is authenticated as that id without creating
+  or looking up a user row, the id is stored in the signed-cookie session, and
+  antiforgery validation is bypassed. This is what the Playwright suite uses.
 - Unauthenticated browser requests redirect to OIDC; unauthenticated htmx
   requests return HTTP 401.
 
