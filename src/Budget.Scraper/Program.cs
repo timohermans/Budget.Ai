@@ -35,7 +35,20 @@ try
     var banking = new BankingPage(page);
     await banking.GotoAsync();
 
-    await Assertions.Expect(page).ToHaveURLAsync(new Regex(@".*(/dashboard|/start)$"));
+    var loggedIn = new Regex(@".*(/dashboard|/start)$");
+    try
+    {
+        await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 5_000 });
+    }
+    catch (PlaywrightException) when (!Console.IsOutputRedirected)
+    {
+        // Rabobank has no automatable login: the code in BANKING_LOGIN_CODE is behind a QR
+        // scan in the Rabo App. When a human is watching, give them time to scan it. The
+        // hourly launchd run has redirected output, so it still fails fast instead of
+        // blocking the next run for ten minutes.
+        Log.Information("Not logged in. Scan the QR code in the Chrome window (10 minutes)...");
+        await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
+    }
 
     if (page.Url.Contains("start"))
     {
