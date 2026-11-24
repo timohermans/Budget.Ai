@@ -50,6 +50,12 @@ class UploadViewTests(BudgetDbTestCase):
         self.assertEqual("/budget", response["Location"])
         self.assertFalse(Transaction.objects.exists())
 
+    def test_upload_with_duplicate_rows_imports_once_and_redirects(self) -> None:
+        response = self.upload(HEADER + "\n" + ROW + "\n" + ROW)
+        self.assertEqual(302, response.status_code)
+        self.assertEqual("/budget/2026/1", response["Location"])
+        self.assertEqual(1, Transaction.objects.count())
+
     def test_upload_malformed_renders_error(self) -> None:
         response = self.upload((HEADER + "\n" + ROW).replace("2026-01-03", "not-a-date", 1))
         self.assertEqual(200, response.status_code)
