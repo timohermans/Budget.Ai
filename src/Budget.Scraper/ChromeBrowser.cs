@@ -5,13 +5,10 @@ namespace Budget.Scraper;
 
 public class ChromeBrowser : IAsyncDisposable
 {
-    private const string ProcessName = "Google Chrome";
-
     private readonly string _browserPath;
     private readonly string _cdpPort;
     private IPlaywright? _playwright;
     private Process? _process = null;
-    private static Process? _process2 = null;
 
     public ChromeBrowser(string browserPath, string cdpPort)
     {
@@ -22,57 +19,79 @@ public class ChromeBrowser : IAsyncDisposable
     public string CdpUrl => $"http://127.0.0.1:{_cdpPort}";
 
     private static string UserDataDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("BANKING_CHROME_PROFILE")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".budget-scraper-chrome");
 
     private static string DefaultChromeUserDataDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("BANKING_CHROME_SOURCE")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Library", "Application Support", "Google", "Chrome");
 
-    private static readonly string[] ExcludedDirNames =
+    // These files are what carry the logged-in session. Everything else Chrome recreates
+    // on first launch, and copying it (caches, shaders, extensions, 1.2 GB of history) only
+    // adds ways for the copy to fail halfway. Cookies are required: without them the profile
+    // is a fresh browser, which is worse than failing loudly.
+    private static readonly (string RelativePath, bool Required)[] SessionFiles =
     [
-        "Cache", "Code Cache", "GPUCache", "GrShaderCache", "ShaderCache",
-        "Service Worker", "Crashpad", "SafetyNet", "Download Service"
+        ("Local State", false),
+        (Path.Combine("Default", "Preferences"), false),
+        (Path.Combine("Default", "Network", "Cookies"), true)
     ];
 
     private static void EnsureUserDataDir()
     {
-        if (Directory.Exists(UserDataDir) && File.GetAttributes(UserDataDir).HasFlag(FileAttributes.ReparsePoint))
-        {
-            Directory.Delete(UserDataDir);
-        }
-
         if (Directory.Exists(UserDataDir))
         {
             return;
         }
 
-        Log.Information("Copying Chrome profile to {Target} (one-time)...", UserDataDir);
-        CopyDirectory(new DirectoryInfo(DefaultChromeUserDataDir), new DirectoryInfo(UserDataDir), top: true);
-        Log.Information("Chrome profile copied.");
-    }
-
-    private static void CopyDirectory(DirectoryInfo source, DirectoryInfo target, bool top)
-    {
-        target.Create();
-
-        foreach (var entry in source.EnumerateFileSystemInfos())
+        // Copy into a staging directory and move it into place afterwards, so a failed copy
+        // (locked file, denied path, disk full) can never leave a half profile that later
+        // runs would happily treat as complete.
+        var staging = $"{UserDataDir}.copying";
+        if (Directory.Exists(staging))
         {
-            if (!top && entry is DirectoryInfo { Name: var name } && ExcludedDirNames.Contains(name))
+            Directory.Delete(staging, recursive: true);
+        }
+
+        Log.Information("Copying the Chrome session to {Target} (one-time)...", UserDataDir);
+        try
+        {
+            foreach (var (relativePath, required) in SessionFiles)
             {
-                continue;
+                var source = Path.Combine(DefaultChromeUserDataDir, relativePath);
+                if (!File.Exists(source))
+                {
+                    if (required)
+                    {
+                        throw new FileNotFoundException(
+                            $"Could not read {source}. Does this process have permission to read {DefaultChromeUserDataDir}?",
+                            source);
+                    }
+
+                    Log.Debug("Skipping {RelativePath}: not present", relativePath);
+                    continue;
+                }
+
+                var destination = Path.Combine(staging, relativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(source, destination);
+                Log.Debug("Copied {RelativePath}", relativePath);
             }
 
-            var destination = Path.Combine(target.FullName, entry.Name);
-            switch (entry)
+            Directory.Move(staging, UserDataDir);
+            Log.Information("Chrome session copied.");
+        }
+        catch (Exception ex)
+        {
+            if (Directory.Exists(staging))
             {
-                case FileInfo file:
-                    file.CopyTo(destination, overwrite: true);
-                    break;
-                case DirectoryInfo dir:
-                    CopyDirectory(dir, new DirectoryInfo(destination), top: false);
-                    break;
+                Directory.Delete(staging, recursive: true);
             }
+
+            Log.Error(ex, $"Could not copy the Chrome session from {DefaultChromeUserDataDir}.");
+            throw;
         }
     }
 
@@ -88,8 +107,6 @@ public class ChromeBrowser : IAsyncDisposable
             return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
         }
 
-        await ForceCloseIfRunningAsync();
-
         StartChrome();
 
         var up = false;
@@ -101,35 +118,40 @@ public class ChromeBrowser : IAsyncDisposable
 
         if (!up)
         {
-            Log.Fatal($"Could not reach {CdpUrl}, even after closing Chrome and relaunching it with the debugging port.");
+            Log.Fatal($"Could not reach {CdpUrl}, even after launching Chrome with the debugging port.");
             return null;
         }
 
         return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
     }
 
+    /// <summary>
+    /// Closes the scraper's own Chrome instance, and only that one. The user's browser is
+    /// never touched: it runs from a different profile, so it has nothing to do with us.
+    /// </summary>
     public async Task QuitAsync()
     {
-        RunProcess("/usr/bin/osascript", "-e", "quit app \"Google Chrome\"");
+        var pids = ScraperChromeProcessIds();
+        if (pids.Length == 0)
+        {
+            return;
+        }
+
+        Log.Information("Closing the scraper Chrome ({Count} process(es))...", pids.Length);
+        Signal(pids, "-TERM");
         if (await WaitUntilClosedAsync(20))
         {
             return;
         }
 
-        RunProcess("/usr/bin/pkill", "-x", ProcessName);
-        if (await WaitUntilClosedAsync(10))
-        {
-            return;
-        }
-
-        RunProcess("/usr/bin/pkill", "-9", "-x", ProcessName);
+        Log.Information("Scraper Chrome did not close in time; killing it.");
+        Signal(ScraperChromeProcessIds(), "-KILL");
         await WaitUntilClosedAsync(10);
     }
 
     public async ValueTask DisposeAsync()
     {
         _process?.Dispose();
-        _process2?.Dispose();
         if (_playwright is null)
         {
             return;
@@ -147,29 +169,12 @@ public class ChromeBrowser : IAsyncDisposable
         await QuitAsync();
     }
 
-    private async Task ForceCloseIfRunningAsync()
-    {
-        if (Process.GetProcessesByName(ProcessName).Length == 0)
-        {
-            return;
-        }
-
-        Log.Fatal("Chrome is running without the debugging port — closing it first.");
-        await QuitAsync();
-
-        if (Process.GetProcessesByName(ProcessName).Length > 0)
-        {
-            Log.Fatal("Chrome did not fully quit; not launching a new instance.");
-            throw new InvalidOperationException("Chrome did not quit.");
-        }
-    }
-
     private async Task<bool> WaitUntilClosedAsync(int attempts)
     {
         for (var i = 0; i < attempts; i++)
         {
             await Task.Delay(500);
-            if (Process.GetProcessesByName(ProcessName).Length == 0)
+            if (ScraperChromeProcessIds().Length == 0)
             {
                 return true;
             }
@@ -178,16 +183,45 @@ public class ChromeBrowser : IAsyncDisposable
         return false;
     }
 
-    private static void RunProcess(string file, params string[] arguments)
+    private static string[] ScraperChromeProcessIds()
     {
-        var info = new ProcessStartInfo(file) { UseShellExecute = false };
-        foreach (var argument in arguments)
+        var info = new ProcessStartInfo("/usr/bin/pgrep")
         {
-            info.ArgumentList.Add(argument);
+            UseShellExecute = false,
+            RedirectStandardOutput = true
+        };
+        info.ArgumentList.Add("-f");
+        info.ArgumentList.Add("--");
+        info.ArgumentList.Add($"--user-data-dir={UserDataDir}");
+
+        using var process = Process.Start(info);
+        if (process is null)
+        {
+            return [];
         }
 
-        var process2 = Process.Start(info);
-        _process2 = process2;
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static void Signal(string[] pids, string signal)
+    {
+        if (pids.Length == 0)
+        {
+            return;
+        }
+
+        var info = new ProcessStartInfo("/bin/kill") { UseShellExecute = false };
+        info.ArgumentList.Add(signal);
+        foreach (var pid in pids)
+        {
+            info.ArgumentList.Add(pid);
+        }
+
+        using var process = Process.Start(info);
+        process?.WaitForExit();
     }
 
     private void StartChrome()
