@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import logging
 
-from django.http import HttpRequest, HttpResponse, HttpResponseNotFound, HttpResponseRedirect
+from django.http import (
+    HttpRequest,
+    HttpResponse,
+    HttpResponseBadRequest,
+    HttpResponseNotFound,
+    HttpResponseRedirect,
+)
 from django.shortcuts import render
 from django.views.decorators.http import require_POST
 
@@ -69,6 +75,7 @@ def toggle_fixed(request: HttpRequest) -> HttpResponse:
         return HttpResponseNotFound()
 
     transaction_id = form.cleaned_data["id"]
+    selected_iban = form.cleaned_data["iban"] or None
     transaction = Transaction.objects.filter(id=transaction_id, user_id=user_id).first()
     if transaction is None:
         logger.warning(
@@ -77,6 +84,16 @@ def toggle_fixed(request: HttpRequest) -> HttpResponse:
             user_id,
         )
         return HttpResponseNotFound()
+
+    own_ibans = queries.get_own_ibans(user_id)
+    if selected_iban is not None and selected_iban not in own_ibans:
+        logger.warning(
+            "Toggle-fixed for transaction %s rejected: iban %s is not an account of user %s",
+            transaction_id,
+            selected_iban,
+            user_id,
+        )
+        return HttpResponseBadRequest("Unknown iban.")
 
     transaction.is_not_fixed = not transaction.is_not_fixed
     transaction.save(update_fields=["is_not_fixed"])
@@ -87,7 +104,6 @@ def toggle_fixed(request: HttpRequest) -> HttpResponse:
         transaction.is_not_fixed,
     )
 
-    own_ibans = queries.get_own_ibans(user_id)
     first_of_month = transaction.date.replace(day=1)
     last_month = (
         first_of_month.replace(year=first_of_month.year - 1, month=12)
@@ -110,7 +126,7 @@ def toggle_fixed(request: HttpRequest) -> HttpResponse:
     summary = services.calculate(
         transaction.date.year,
         transaction.date.month,
-        None,
+        selected_iban,
         window,
         own_ibans,
     )
@@ -128,6 +144,7 @@ def toggle_fixed(request: HttpRequest) -> HttpResponse:
     )
     context = {
         "transaction": template,
+        "iban": selected_iban,
         "week_number": week_number,
         "spent": summary.spent,
         "left": summary.left,

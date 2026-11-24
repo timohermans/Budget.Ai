@@ -11,3 +11,4 @@ class UploadForm(forms.Form):
 
 class ToggleFixedForm(forms.Form):
     id = forms.IntegerField(min_value=1)
+    iban = forms.CharField(required=False)

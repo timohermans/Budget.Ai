@@ -8,8 +8,7 @@
   {% csrf_token %}
 
   <input type="hidden" name="id" value="{{ transaction.id }}" />
-  <input type="hidden" name="iban" value="" />
-  <input type="hidden" name="week" value="{% if week_number %}{{ week_number }}{% endif %}" />
+  <input type="hidden" name="iban" value="{{ iban|default:'' }}" />
 
   <button
     type="submit"
