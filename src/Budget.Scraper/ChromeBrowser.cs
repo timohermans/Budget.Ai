@@ -28,15 +28,20 @@ public class ChromeBrowser : IAsyncDisposable
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Library", "Application Support", "Google", "Chrome");
 
-    // These files are what carry the logged-in session. Everything else Chrome recreates
-    // on first launch, and copying it (caches, shaders, extensions, 1.2 GB of history) only
-    // adds ways for the copy to fail halfway. Cookies are required: without them the profile
-    // is a fresh browser, which is worse than failing loudly.
-    private static readonly (string RelativePath, bool Required)[] SessionFiles =
+    // Cookies are what carry the logged-in session and are required. Everything else is
+    // best effort: Chrome recreates it, and on macOS the cookie key lives in the Keychain,
+    // not in Local State.
+    private static readonly string[] SessionFiles =
     [
-        ("Local State", false),
-        (Path.Combine("Default", "Preferences"), false),
-        (Path.Combine("Default", "Network", "Cookies"), true)
+        "Local State",
+        Path.Combine("Default", "Preferences")
+    ];
+
+    // Chrome moved this database in v96; older profiles still keep it at Default/Cookies.
+    private static readonly string[] CookieFiles =
+    [
+        Path.Combine("Default", "Network", "Cookies"),
+        Path.Combine("Default", "Cookies")
     ];
 
     private static void EnsureUserDataDir()
@@ -58,27 +63,21 @@ public class ChromeBrowser : IAsyncDisposable
         Log.Information("Copying the Chrome session to {Target} (one-time)...", UserDataDir);
         try
         {
-            foreach (var (relativePath, required) in SessionFiles)
+            foreach (var relativePath in SessionFiles)
             {
-                var source = Path.Combine(DefaultChromeUserDataDir, relativePath);
-                if (!File.Exists(source))
-                {
-                    if (required)
-                    {
-                        throw new FileNotFoundException(
-                            $"Could not read {source}. Does this process have permission to read {DefaultChromeUserDataDir}?",
-                            source);
-                    }
-
-                    Log.Debug("Skipping {RelativePath}: not present", relativePath);
-                    continue;
-                }
-
-                var destination = Path.Combine(staging, relativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(source, destination);
-                Log.Debug("Copied {RelativePath}", relativePath);
+                CopySessionFile(relativePath, staging, required: false);
             }
+
+            var cookies = CookieFiles
+                .FirstOrDefault(relativePath => File.Exists(Path.Combine(DefaultChromeUserDataDir, relativePath)));
+            if (cookies is null)
+            {
+                throw new FileNotFoundException(
+                    $"Could not read {string.Join(" or ", CookieFiles)} under {DefaultChromeUserDataDir}. " +
+                    "Does this process have permission to read the Chrome profile?");
+            }
+
+            CopySessionFile(cookies, staging, required: true);
 
             Directory.Move(staging, UserDataDir);
             Log.Information("Chrome session copied.");
@@ -92,6 +91,35 @@ public class ChromeBrowser : IAsyncDisposable
 
             Log.Error(ex, $"Could not copy the Chrome session from {DefaultChromeUserDataDir}.");
             throw;
+        }
+    }
+
+    private static void CopySessionFile(string relativePath, string staging, bool required)
+    {
+        var source = Path.Combine(DefaultChromeUserDataDir, relativePath);
+        if (!File.Exists(source))
+        {
+            if (required)
+            {
+                throw new FileNotFoundException($"Could not read {source}.", source);
+            }
+
+            Log.Debug("Skipping {RelativePath}: not present", relativePath);
+            return;
+        }
+
+        try
+        {
+            var destination = Path.Combine(staging, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(source, destination);
+            Log.Debug("Copied {RelativePath}", relativePath);
+        }
+        catch (Exception ex) when (!required)
+        {
+            // Best effort: a locked or denied settings file costs a preference, not the session.
+            // Reported at error level so it shows up in the OTLP log rather than only in the file.
+            Log.Error(ex, "Could not copy {RelativePath}; continuing without it", relativePath);
         }
     }
 
