@@ -88,6 +88,32 @@ class ImporterProcessTests(BudgetDbTestCase):
         max_date = importer.process((HEADER + "\n" + ROW + "\n" + row2).encode("latin-1"), "user-1")
         self.assertEqual(date(2026, 2, 5), max_date)
 
+    def test_process_when_same_row_twice_in_one_file_then_inserted_once(self) -> None:
+        content = (HEADER + "\n" + ROW + "\n" + ROW).encode("latin-1")
+        result = importer.process(content, "user-1")
+        self.assertEqual(date(2026, 1, 3), result)
+        self.assertEqual(1, Transaction.objects.filter(user_id="user-1").count())
+
+    def test_process_when_duplicate_interleaved_then_new_row_still_inserted(self) -> None:
+        row2 = ROW.replace("2026-01-03", "2026-01-05").replace(
+            "000000000000000001", "000000000000000002"
+        )
+        content = (HEADER + "\n" + ROW + "\n" + ROW + "\n" + row2).encode("latin-1")
+        importer.process(content, "user-1")
+        follow_numbers = Transaction.objects.filter(user_id="user-1").values_list(
+            "follow_number", flat=True
+        )
+        self.assertEqual({1, 2}, set(follow_numbers))
+
+    def test_process_when_same_follow_number_on_other_iban_then_both_inserted(self) -> None:
+        other_account = ROW.replace('"OWNED1"', '"OWNED2"')
+        content = (HEADER + "\n" + ROW + "\n" + other_account).encode("latin-1")
+        importer.process(content, "user-1")
+        self.assertEqual(
+            {"OWNED1", "OWNED2"},
+            set(Transaction.objects.filter(user_id="user-1").values_list("iban", flat=True)),
+        )
+
     def test_process_when_only_header_then_none_and_no_rows(self) -> None:
         self.assertIsNone(importer.process(HEADER.encode("latin-1"), "user-1"))
         self.assertFalse(Transaction.objects.exists())

@@ -76,7 +76,7 @@ def parse(content: bytes, user_id: str) -> list[Transaction]:
 
 
 def process(content: bytes, user_id: str) -> date | None:
-    """Insert rows that are not already present for the user and return the max date."""
+    """Insert rows not already stored for the user and return the max date."""
     rows = parse(content, user_id)
     if not rows:
         logger.warning("Rabobank CSV for user %s contained no transaction rows", user_id)
@@ -84,11 +84,14 @@ def process(content: bytes, user_id: str) -> date | None:
 
     max_date = max(transaction.date for transaction in rows)
     existing = set(Transaction.objects.filter(user_id=user_id).values_list("iban", "follow_number"))
-    to_add = [
-        transaction
-        for transaction in rows
-        if (transaction.iban, transaction.follow_number) not in existing
-    ]
+    to_add: list[Transaction] = []
+    seen: set[tuple[str, int]] = set()
+    for transaction in rows:
+        key = (transaction.iban, transaction.follow_number)
+        if key in existing or key in seen:
+            continue
+        seen.add(key)
+        to_add.append(transaction)
 
     if to_add:
         Transaction.objects.bulk_create(to_add)
