@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -111,12 +112,33 @@ def _database_settings() -> dict[str, Any]:
     }
 
 
-SECRET_KEY = _env("BUDGET_SECRET_KEY") or _env("SECRET_KEY") or "django-insecure-dev-only-budget-ai"
-DEBUG = _env_bool("BUDGET_DEBUG", default=_env("BUDGET_ENV", "development") != "production")
+DEBUG = _env_bool("BUDGET_DEBUG")
+
+_DEV_SECRET_KEY = "django-insecure-dev-only-budget-ai"
+
+
+def _secret_key(*, debug: bool) -> str:
+    """Return the configured secret key, refusing the development fallback in production."""
+    key = _env("BUDGET_SECRET_KEY") or _env("SECRET_KEY")
+    if key.startswith("django-insecure-") and not debug:
+        raise ImproperlyConfigured(
+            "BUDGET_SECRET_KEY is the Django development placeholder; set a real secret "
+            "when BUDGET_DEBUG is disabled."
+        )
+    if key:
+        return key
+    if not debug:
+        raise ImproperlyConfigured(
+            "BUDGET_SECRET_KEY (or SECRET_KEY) must be set when BUDGET_DEBUG is disabled."
+        )
+    return _DEV_SECRET_KEY
+
+
+SECRET_KEY = _secret_key(debug=DEBUG)
 ALLOWED_HOSTS = _env_list("BUDGET_ALLOWED_HOSTS", ["*"] if DEBUG else [])
 CSRF_TRUSTED_ORIGINS = _env_list("BUDGET_CSRF_TRUSTED_ORIGINS")
 
-TEST_MODE = DEBUG and _env_bool("BUDGET_TEST_MODE", default=True)
+TEST_MODE = DEBUG and _env_bool("BUDGET_TEST_MODE")
 
 DATABASES = {"default": _database_settings()}
 DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
