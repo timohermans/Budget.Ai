@@ -35,7 +35,10 @@ try
     var banking = new BankingPage(page);
     await banking.GotoAsync();
 
-    var loggedIn = new Regex(@".*(/dashboard|/start)$");
+    // Only /dashboard means logged in. /welcome is the QR screen and /start is the access-code
+    // screen — Rabobank moved the login there, so treating /start as "in" hid expired sessions
+    // behind a confusing "element not found 'Gezamenlijk betaal'" instead.
+    var loggedIn = new Regex(@".*/dashboard$");
     try
     {
         await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 5_000 });
@@ -55,11 +58,6 @@ try
         // blocking the next run for ten minutes.
         Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
         await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
-    }
-
-    if (page.Url.Contains("start"))
-    {
-        await banking.LoginAsync();
     }
 
     await Assertions.Expect(banking.AccountName()).ToHaveTextAsync("Gezamenlijk betaal");
