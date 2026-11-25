@@ -18,18 +18,21 @@ public class BankingPage
 
     public async Task LoginAsync()
     {
-        try
+        var code = Environment.GetEnvironmentVariable("BANKING_LOGIN_CODE");
+        if (string.IsNullOrWhiteSpace(code))
         {
-            await CodeInput().FillAsync(Environment.GetEnvironmentVariable("BANKING_LOGIN_CODE") ?? "", new LocatorFillOptions { Timeout = 5 * 1000 });
+            throw new InvalidOperationException("BANKING_LOGIN_CODE is not set, so the access code cannot be entered.");
         }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "No need to fill in code. This is normal when banking session is still live");
-        }
+
+        await CodeInput().FillAsync(code, new LocatorFillOptions { Timeout = 10 * 1000 });
+        await CodeInput().PressAsync("Enter");
     }
 
     public ILocator AccountName() => _page.Locator("#account-name");
-    public ILocator CodeInput() => _page.Locator("#rass-tin-code-input");
+
+    // The access-code field lives inside a shadow root, where the CSS engine does not reach it
+    // from the page; the accessibility tree does.
+    public ILocator CodeInput() => _page.GetByRole(AriaRole.Textbox);
     public ILocator PaymentAccountRowItem() => _page.Locator("feature-product-overview-card-item:first-child").GetByText("Gezamenlijk betaal");
     public ILocator DownloadTransactionsLink() => _page.GetByText("Download transacties");
     public ILocator FromLastDownloadRadioButton() => _page.Locator("[data-test=\"period-radio-last_download\"]").GetByText("Vanaf de laatste download");

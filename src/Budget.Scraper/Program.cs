@@ -45,19 +45,37 @@ try
     }
     catch (PlaywrightException)
     {
-        Log.Error("Rabobank session expired: the browser is on {Url}, so this run cannot continue.", page.Url);
-
-        if (Console.IsOutputRedirected)
+        if (page.Url.Contains("/start"))
         {
-            throw;
+            // /start is the access-code screen and it still knows the device ("Timo"), so the
+            // session only needs re-authenticating, not a full QR login.
+            Log.Information("Access code required on {Url}; submitting BANKING_LOGIN_CODE.", page.Url);
+            await banking.LoginAsync();
+            try
+            {
+                await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 60_000 });
+            }
+            catch (PlaywrightException)
+            {
+                Log.Error("Access code login did not complete; the browser is on {Url}.", page.Url);
+                throw;
+            }
         }
+        else
+        {
+            Log.Error("Rabobank session expired: the browser is on {Url}, so this run cannot continue.", page.Url);
 
-        // Rabobank has no automatable login: the code in BANKING_LOGIN_CODE is behind a QR
-        // scan in the Rabo App. When a human is watching, give them time to scan it. The
-        // hourly launchd run has redirected output, so it still fails fast instead of
-        // blocking the next run for ten minutes.
-        Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
-        await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
+            if (Console.IsOutputRedirected)
+            {
+                throw;
+            }
+
+            // Rabobank's other login method is a QR scan in the Rabo App, which no code can
+            // automate. When a human is watching, give them time to scan it. The hourly launchd
+            // run has redirected output, so it still fails fast instead of blocking the next run.
+            Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
+            await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
+        }
     }
 
     await Assertions.Expect(banking.AccountName()).ToHaveTextAsync("Gezamenlijk betaal");
