@@ -284,6 +284,12 @@ public class ChromeBrowser : IAsyncDisposable
         // login is lost on the next restart, which is why runs started failing hours apart.
         info.ArgumentList.Add("--restore-last-session");
         info.ArgumentList.Add("--hide-crash-restore-bubble");
+        // macOS marks windows as occluded while the screen is locked, and Chrome then throttles
+        // or freezes the renderer. Rabobank's login page builds its form in JavaScript, so on an
+        // idle machine the spinner never gave way to the access-code field within the timeout.
+        info.ArgumentList.Add("--disable-backgrounding-occluded-windows");
+        info.ArgumentList.Add("--disable-renderer-backgrounding");
+        info.ArgumentList.Add("--disable-background-timer-throttling");
 
         var process = Process.Start(info);
         _process = process;

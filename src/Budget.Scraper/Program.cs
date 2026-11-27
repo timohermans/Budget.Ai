@@ -32,50 +32,46 @@ try
 
     var context = browser.Contexts.FirstOrDefault() ?? await browser.NewContextAsync();
     var page = await context.NewPageAsync();
+    // With --restore-last-session the window's original tab is still in front; make ours the
+    // active one so the page is not rendered in the background.
+    await page.BringToFrontAsync();
     var banking = new BankingPage(page);
     await banking.GotoAsync();
 
-    // Only /dashboard means logged in. /welcome is the QR screen and /start is the access-code
-    // screen — Rabobank moved the login there, so treating /start as "in" hid expired sessions
-    // behind a confusing "element not found 'Gezamenlijk betaal'" instead.
-    var loggedIn = new Regex(@".*/dashboard$");
-    try
+    var state = await banking.WaitForLoginStateAsync(TimeSpan.FromSeconds(60));
+    if (state == LoginState.AccessCodeRequired)
     {
-        await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 5_000 });
-    }
-    catch (PlaywrightException)
-    {
-        if (page.Url.Contains("/start"))
+        Log.Information("Access code required on {Url}; submitting BANKING_LOGIN_CODE.", banking.Url);
+        try
         {
-            // /start is the access-code screen and it still knows the device ("Timo"), so the
-            // session only needs re-authenticating, not a full QR login.
-            Log.Information("Access code required on {Url}; submitting BANKING_LOGIN_CODE.", page.Url);
             await banking.LoginAsync();
-            try
-            {
-                await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 60_000 });
-            }
-            catch (PlaywrightException)
-            {
-                Log.Error("Access code login did not complete; the browser is on {Url}.", page.Url);
-                throw;
-            }
         }
-        else
+        catch (PlaywrightException) when (banking.IsLoggedIn)
         {
-            Log.Error("Rabobank session expired: the browser is on {Url}, so this run cannot continue.", page.Url);
-
-            if (Console.IsOutputRedirected)
-            {
-                throw;
-            }
-
-            // Rabobank's other login method is a QR scan in the Rabo App, which no code can
-            // automate. When a human is watching, give them time to scan it. The hourly launchd
-            // run has redirected output, so it still fails fast instead of blocking the next run.
-            Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
-            await Assertions.Expect(page).ToHaveURLAsync(loggedIn, new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
+            // The app restored the session between the check and the fill.
         }
+
+        if (!await banking.WaitForDashboardAsync(TimeSpan.FromSeconds(60)))
+        {
+            Log.Error("Access code login did not complete; the browser is on {Url}.", banking.Url);
+            throw new TimeoutException($"Access code login did not reach the dashboard; the browser is on {banking.Url}.");
+        }
+    }
+    else if (state == LoginState.Unknown)
+    {
+        Log.Error("Rabobank session expired: the browser is on {Url}, so this run cannot continue.", banking.Url);
+
+        if (Console.IsOutputRedirected)
+        {
+            throw new TimeoutException($"Rabobank session expired; the browser is on {banking.Url}.");
+        }
+
+        // Rabobank's other login method is a QR scan in the Rabo App, which no code can
+        // automate. When a human is watching, give them time to scan it. The hourly launchd
+        // run has redirected output, so it still fails fast instead of blocking the next run.
+        Log.Error("Scan the QR code in the browser window within 10 minutes to log in again.");
+        await Assertions.Expect(page).ToHaveURLAsync(BankingPage.DashboardUrl,
+            new PageAssertionsToHaveURLOptions { Timeout = 10 * 60 * 1000 });
     }
 
     await Assertions.Expect(banking.AccountName()).ToHaveTextAsync("Gezamenlijk betaal");
