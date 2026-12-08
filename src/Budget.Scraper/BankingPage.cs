@@ -36,11 +36,14 @@ public class BankingPage
     /// <summary>
     /// Waits for the login flow to settle into an outcome instead of judging the first URL that
     /// happens to be on screen. /start is transient, so a cold start looked like it needed an
-    /// access code while it was in fact restoring the session on its way to /dashboard.
+    /// access code while it was in fact restoring the session on its way to /dashboard. The
+    /// grace period keeps us from touching the form during that restore, and the timeout bounds
+    /// how long a screen without a usable login method can stall a run.
     /// </summary>
-    public async Task<LoginState> WaitForLoginStateAsync(TimeSpan timeout)
+    public async Task<LoginState> WaitForLoginStateAsync(TimeSpan grace, TimeSpan timeout)
     {
-        var deadline = DateTime.UtcNow + timeout;
+        var started = DateTime.UtcNow;
+        var deadline = started + timeout;
         while (DateTime.UtcNow < deadline)
         {
             if (IsLoggedIn)
@@ -48,7 +51,8 @@ public class BankingPage
                 return LoginState.LoggedIn;
             }
 
-            if (await IsVisibleAsync(CodeInput()) || await IsVisibleAsync(AccessCodeMethodButton()))
+            if (DateTime.UtcNow - started >= grace
+                && (await IsVisibleAsync(CodeInput()) || await IsVisibleAsync(AccessCodeMethodButton())))
             {
                 return LoginState.AccessCodeRequired;
             }
@@ -83,17 +87,56 @@ public class BankingPage
             throw new InvalidOperationException("BANKING_LOGIN_CODE is not set, so the access code cannot be entered.");
         }
 
-        // Once the banking session itself has expired, Rabobank first offers the login methods
-        // (Rabo App, scanner, Random Reader, access code). The device is still known, so the
-        // access code is all we need — pick that method before typing it.
-        if (!await IsVisibleAsync(CodeInput()) && await IsVisibleAsync(AccessCodeMethodButton()))
-        {
-            Log.Information("Choosing the access-code login method on {Url}.", Url);
-            await AccessCodeMethodButton().ClickAsync(new LocatorClickOptions { Timeout = 15 * 1000 });
-        }
+        // TODO: I'm really wondering if this is necessary. Remove in future and test again.
 
-        await CodeInput().FillAsync(code, new LocatorFillOptions { Timeout = 30 * 1000 });
-        await CodeInput().PressAsync("Enter", new LocatorPressOptions { Timeout = 30 * 1000 });
+        // The page can reload while the code is being typed — Rabobank's prelogin redirect and
+        // the login-method switch both do that — so an interrupted attempt is retried rather
+        // than treated as a failed login. Playwright reports action timeouts as
+        // System.TimeoutException, which is why both types are caught here. The dashboard URL
+        // decides whether the run succeeded; this method never does.
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            if (IsLoggedIn)
+            {
+                return;
+            }
+
+            try
+            {
+                // Once the banking session itself has expired, Rabobank first offers the login
+                // methods (Rabo App, scanner, Random Reader, access code). The device is still
+                // known, so the access code is all we need — pick that method before typing it.
+                if (!await IsVisibleAsync(CodeInput()) && await IsVisibleAsync(AccessCodeMethodButton()))
+                {
+                    Log.Information("Choosing the access-code login method on {Url}.", Url);
+                    await AccessCodeMethodButton().ClickAsync(new LocatorClickOptions { Timeout = 15 * 1000 });
+                }
+
+                await CodeInput().FillAsync(code, new LocatorFillOptions { Timeout = 15 * 1000 });
+
+                // The field submits itself once the last digit is in, which detaches it and
+                // sends the page to the dashboard. Enter is only the fallback for when it does
+                // not, so do not wait on it while the login is already completing.
+                if (await WaitForDashboardAsync(TimeSpan.FromSeconds(3)))
+                {
+                    return;
+                }
+
+                await CodeInput().PressAsync("Enter", new LocatorPressOptions { Timeout = 10 * 1000 });
+                return;
+            }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+            {
+                Log.Debug(ex, "Access code attempt {Attempt} was interrupted; checking the page again", attempt);
+
+                // A navigation takes a moment to commit. If the session turned out to be alive
+                // and the app is now walking to the dashboard, let it finish and stop typing.
+                if (await WaitForDashboardAsync(TimeSpan.FromSeconds(5)))
+                {
+                    return;
+                }
+            }
+        }
     }
 
     private async Task<bool> IsVisibleAsync(ILocator locator)
@@ -102,14 +145,12 @@ public class BankingPage
         {
             return await locator.IsVisibleAsync();
         }
-        catch (PlaywrightException)
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
             // The document was replaced while we looked at it; the caller will look again.
             return false;
         }
     }
-
-    public ILocator AccountName() => _page.Locator("#account-name");
 
     // The access-code field lives inside a shadow root, where the CSS engine does not reach it
     // from the page; the accessibility tree does.
@@ -120,7 +161,13 @@ public class BankingPage
         NameRegex = new Regex("toegangscode|access code", RegexOptions.IgnoreCase)
     });
 
-    public ILocator PaymentAccountRowItem() => _page.Locator("feature-product-overview-card-item:first-child").GetByText("Gezamenlijk betaal");
+    // The overview lists each payment account as a link whose accessible name starts with the
+    // account name, e.g. "Gezamenlijk betaal. Saldo € 2.863,48. Rekeninghouder ...". Rabobank
+    // replaced the old #account-name heading with these cards in December 2026, so the account
+    // is picked from the overview instead of asserted by id.
+    public ILocator PaymentAccountLink(string accountName) => _page.GetByRole(AriaRole.Link,
+        new PageGetByRoleOptions { NameRegex = new Regex($"^{Regex.Escape(accountName)}\\b") });
+
     public ILocator DownloadTransactionsLink() => _page.GetByText("Download transacties");
     public ILocator FromLastDownloadRadioButton() => _page.Locator("[data-test=\"period-radio-last_download\"]").GetByText("Vanaf de laatste download");
     public ILocator DownloadTransactionsSubmit() => _page.Locator("[data-test=\"download-button\"]");
