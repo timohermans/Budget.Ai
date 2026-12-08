@@ -5,13 +5,11 @@ namespace Budget.Scraper;
 
 public class ChromeBrowser : IAsyncDisposable
 {
-    private const string ProcessName = "Google Chrome";
-
     private readonly string _browserPath;
     private readonly string _cdpPort;
     private IPlaywright? _playwright;
     private Process? _process = null;
-    private static Process? _process2 = null;
+    private IBrowser? _browser;
 
     public ChromeBrowser(string browserPath, string cdpPort)
     {
@@ -22,57 +20,107 @@ public class ChromeBrowser : IAsyncDisposable
     public string CdpUrl => $"http://127.0.0.1:{_cdpPort}";
 
     private static string UserDataDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("BANKING_CHROME_PROFILE")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".budget-scraper-chrome");
 
     private static string DefaultChromeUserDataDir =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("BANKING_CHROME_SOURCE")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Library", "Application Support", "Google", "Chrome");
 
-    private static readonly string[] ExcludedDirNames =
+    // Cookies are what carry the logged-in session and are required. Everything else is
+    // best effort: Chrome recreates it, and on macOS the cookie key lives in the Keychain,
+    // not in Local State.
+    private static readonly string[] SessionFiles =
     [
-        "Cache", "Code Cache", "GPUCache", "GrShaderCache", "ShaderCache",
-        "Service Worker", "Crashpad", "SafetyNet", "Download Service"
+        "Local State",
+        Path.Combine("Default", "Preferences")
+    ];
+
+    // Chrome moved this database in v96; older profiles still keep it at Default/Cookies.
+    private static readonly string[] CookieFiles =
+    [
+        Path.Combine("Default", "Network", "Cookies"),
+        Path.Combine("Default", "Cookies")
     ];
 
     private static void EnsureUserDataDir()
     {
-        if (Directory.Exists(UserDataDir) && File.GetAttributes(UserDataDir).HasFlag(FileAttributes.ReparsePoint))
-        {
-            Directory.Delete(UserDataDir);
-        }
-
         if (Directory.Exists(UserDataDir))
         {
             return;
         }
 
-        Log.Information("Copying Chrome profile to {Target} (one-time)...", UserDataDir);
-        CopyDirectory(new DirectoryInfo(DefaultChromeUserDataDir), new DirectoryInfo(UserDataDir), top: true);
-        Log.Information("Chrome profile copied.");
+        // Copy into a staging directory and move it into place afterwards, so a failed copy
+        // (locked file, denied path, disk full) can never leave a half profile that later
+        // runs would happily treat as complete.
+        var staging = $"{UserDataDir}.copying";
+        if (Directory.Exists(staging))
+        {
+            Directory.Delete(staging, recursive: true);
+        }
+
+        Log.Information("Copying the Chrome session to {Target} (one-time)...", UserDataDir);
+        try
+        {
+            foreach (var relativePath in SessionFiles)
+            {
+                CopySessionFile(relativePath, staging, required: false);
+            }
+
+            var cookies = CookieFiles
+                .FirstOrDefault(relativePath => File.Exists(Path.Combine(DefaultChromeUserDataDir, relativePath)));
+            if (cookies is null)
+            {
+                throw new FileNotFoundException(
+                    $"Could not read {string.Join(" or ", CookieFiles)} under {DefaultChromeUserDataDir}. " +
+                    "Does this process have permission to read the Chrome profile?");
+            }
+
+            CopySessionFile(cookies, staging, required: true);
+
+            Directory.Move(staging, UserDataDir);
+            Log.Information("Chrome session copied.");
+        }
+        catch (Exception ex)
+        {
+            if (Directory.Exists(staging))
+            {
+                Directory.Delete(staging, recursive: true);
+            }
+
+            Log.Error(ex, $"Could not copy the Chrome session from {DefaultChromeUserDataDir}.");
+            throw;
+        }
     }
 
-    private static void CopyDirectory(DirectoryInfo source, DirectoryInfo target, bool top)
+    private static void CopySessionFile(string relativePath, string staging, bool required)
     {
-        target.Create();
-
-        foreach (var entry in source.EnumerateFileSystemInfos())
+        var source = Path.Combine(DefaultChromeUserDataDir, relativePath);
+        if (!File.Exists(source))
         {
-            if (!top && entry is DirectoryInfo { Name: var name } && ExcludedDirNames.Contains(name))
+            if (required)
             {
-                continue;
+                throw new FileNotFoundException($"Could not read {source}.", source);
             }
 
-            var destination = Path.Combine(target.FullName, entry.Name);
-            switch (entry)
-            {
-                case FileInfo file:
-                    file.CopyTo(destination, overwrite: true);
-                    break;
-                case DirectoryInfo dir:
-                    CopyDirectory(dir, new DirectoryInfo(destination), top: false);
-                    break;
-            }
+            Log.Debug("Skipping {RelativePath}: not present", relativePath);
+            return;
+        }
+
+        try
+        {
+            var destination = Path.Combine(staging, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(source, destination);
+            Log.Debug("Copied {RelativePath}", relativePath);
+        }
+        catch (Exception ex) when (!required)
+        {
+            // Best effort: a locked or denied settings file costs a preference, not the session.
+            // Reported at error level so it shows up in the OTLP log rather than only in the file.
+            Log.Error(ex, "Could not copy {RelativePath}; continuing without it", relativePath);
         }
     }
 
@@ -85,10 +133,9 @@ public class ChromeBrowser : IAsyncDisposable
         if (await IsCdpUpAsync())
         {
             Log.Debug("CDP is already running");
-            return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+            _browser = await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+            return _browser;
         }
-
-        await ForceCloseIfRunningAsync();
 
         StartChrome();
 
@@ -101,67 +148,72 @@ public class ChromeBrowser : IAsyncDisposable
 
         if (!up)
         {
-            Log.Fatal($"Could not reach {CdpUrl}, even after closing Chrome and relaunching it with the debugging port.");
+            Log.Fatal($"Could not reach {CdpUrl}, even after launching Chrome with the debugging port.");
             return null;
         }
 
-        return await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+        _browser = await _playwright.Chromium.ConnectOverCDPAsync(CdpUrl);
+        return _browser;
     }
 
+    /// <summary>
+    /// Closes the scraper's own Chrome instance, and only that one. The user's browser is
+    /// never touched: it runs from a different profile, so it has nothing to do with us.
+    /// </summary>
     public async Task QuitAsync()
     {
-        RunProcess("/usr/bin/osascript", "-e", "quit app \"Google Chrome\"");
+        var pids = ScraperChromeProcessIds();
+        if (pids.Length == 0)
+        {
+            return;
+        }
+
+        Log.Information("Closing the scraper Chrome ({Count} process(es))...", pids.Length);
+        Signal(pids, "-TERM");
         if (await WaitUntilClosedAsync(20))
         {
             return;
         }
 
-        RunProcess("/usr/bin/pkill", "-x", ProcessName);
-        if (await WaitUntilClosedAsync(10))
-        {
-            return;
-        }
-
-        RunProcess("/usr/bin/pkill", "-9", "-x", ProcessName);
+        Log.Information("Scraper Chrome did not close in time; killing it.");
+        Signal(ScraperChromeProcessIds(), "-KILL");
         await WaitUntilClosedAsync(10);
     }
 
     public async ValueTask DisposeAsync()
     {
         _process?.Dispose();
-        _process2?.Dispose();
-        if (_playwright is null)
+
+        // Ask Chrome to shut itself down through Browser.close so it takes its normal exit
+        // path, which is what flushes the cookie database. A signal does not, and the session
+        // is only as durable as what actually reaches disk.
+        if (_browser is not null)
         {
-            return;
+            try
+            {
+                await _browser.CloseAsync();
+            }
+            catch (PlaywrightException ex)
+            {
+                Log.Debug(ex, "Could not close the browser over CDP");
+            }
+
+            _browser = null;
         }
 
-        if (_playwright is IAsyncDisposable asyncDisposable)
+        if (_playwright is not null)
         {
-            await asyncDisposable.DisposeAsync();
-        }
-        else if (_playwright is IDisposable disposable)
-        {
-            disposable.Dispose();
+            if (_playwright is IAsyncDisposable asyncDisposable)
+            {
+                await asyncDisposable.DisposeAsync();
+            }
+            else if (_playwright is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
         }
 
         await QuitAsync();
-    }
-
-    private async Task ForceCloseIfRunningAsync()
-    {
-        if (Process.GetProcessesByName(ProcessName).Length == 0)
-        {
-            return;
-        }
-
-        Log.Fatal("Chrome is running without the debugging port — closing it first.");
-        await QuitAsync();
-
-        if (Process.GetProcessesByName(ProcessName).Length > 0)
-        {
-            Log.Fatal("Chrome did not fully quit; not launching a new instance.");
-            throw new InvalidOperationException("Chrome did not quit.");
-        }
     }
 
     private async Task<bool> WaitUntilClosedAsync(int attempts)
@@ -169,7 +221,7 @@ public class ChromeBrowser : IAsyncDisposable
         for (var i = 0; i < attempts; i++)
         {
             await Task.Delay(500);
-            if (Process.GetProcessesByName(ProcessName).Length == 0)
+            if (ScraperChromeProcessIds().Length == 0)
             {
                 return true;
             }
@@ -178,16 +230,45 @@ public class ChromeBrowser : IAsyncDisposable
         return false;
     }
 
-    private static void RunProcess(string file, params string[] arguments)
+    private static string[] ScraperChromeProcessIds()
     {
-        var info = new ProcessStartInfo(file) { UseShellExecute = false };
-        foreach (var argument in arguments)
+        var info = new ProcessStartInfo("/usr/bin/pgrep")
         {
-            info.ArgumentList.Add(argument);
+            UseShellExecute = false,
+            RedirectStandardOutput = true
+        };
+        info.ArgumentList.Add("-f");
+        info.ArgumentList.Add("--");
+        info.ArgumentList.Add($"--user-data-dir={UserDataDir}");
+
+        using var process = Process.Start(info);
+        if (process is null)
+        {
+            return [];
         }
 
-        var process2 = Process.Start(info);
-        _process2 = process2;
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static void Signal(string[] pids, string signal)
+    {
+        if (pids.Length == 0)
+        {
+            return;
+        }
+
+        var info = new ProcessStartInfo("/bin/kill") { UseShellExecute = false };
+        info.ArgumentList.Add(signal);
+        foreach (var pid in pids)
+        {
+            info.ArgumentList.Add(pid);
+        }
+
+        using var process = Process.Start(info);
+        process?.WaitForExit();
     }
 
     private void StartChrome()
@@ -198,6 +279,17 @@ public class ChromeBrowser : IAsyncDisposable
         var info = new ProcessStartInfo(_browserPath) { UseShellExecute = false };
         info.ArgumentList.Add($"--remote-debugging-port={_cdpPort}");
         info.ArgumentList.Add($"--user-data-dir={UserDataDir}");
+        // Rabobank's authenticated session is a session-scoped cookie, and Chrome only writes
+        // those to disk when it intends to restore the previous session. Without this the
+        // login is lost on the next restart, which is why runs started failing hours apart.
+        info.ArgumentList.Add("--restore-last-session");
+        info.ArgumentList.Add("--hide-crash-restore-bubble");
+        // macOS marks windows as occluded while the screen is locked, and Chrome then throttles
+        // or freezes the renderer. Rabobank's login page builds its form in JavaScript, so on an
+        // idle machine the spinner never gave way to the access-code field within the timeout.
+        info.ArgumentList.Add("--disable-backgrounding-occluded-windows");
+        info.ArgumentList.Add("--disable-renderer-backgrounding");
+        info.ArgumentList.Add("--disable-background-timer-throttling");
 
         var process = Process.Start(info);
         _process = process;
